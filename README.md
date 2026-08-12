@@ -1,6 +1,6 @@
 # VM Bridger
 
-`VMBridger` lets one bot transaction claim Yearn's Curve VoteMarket rewards on Arbitrum and bridge every supplied reward-token balance to Yearn's Fee Burner on Ethereum. Yearn's yLockers Safe owns and upgrades the proxy; the bot cannot change custody, integrations, destinations, or destination gas policy.
+`VMBridger` lets one bot transaction claim Yearn's Curve VoteMarket rewards on Arbitrum and bridge the resulting reward-token balances to Yearn's Fee Burner on Ethereum. Its read-only planner turns candidate claims into exact transaction calldata and a refundable bridge-fee budget. Yearn's yLockers Safe owns and upgrades the proxy; the bot cannot change custody, integrations, destinations, or bridge policy.
 
 The project is a standalone Foundry repository using Solidity 0.8.36 and OpenZeppelin Contracts and Contracts Upgradeable [5.7.0](https://github.com/OpenZeppelin/openzeppelin-contracts/releases/tag/v5.7.0).
 
@@ -31,7 +31,7 @@ Live state also confirms that:
 
 The previous contract could not execute the live bridge flow: its bridge entrypoint was non-payable, so it could not fund CCIP, and it approved the addresses supplied to the Bundler even though the Bundler expects mainnet-native addresses and pulls their TokenFactory wrappers on Arbitrum.
 
-`VMBridger` performs that conversion internally. The bot supplies the exact `rewardToken` addresses exposed by VoteMarket campaigns. The contract validates each one with TokenFactory, approves its wrapped balance, passes the corresponding mainnet address to the Bundler, and forwards `msg.value`. LaPoste refunds unused native value to the contract, which immediately refunds the caller.
+`getExecutionPlan` reads the supplied campaigns from VoteMarket, derives and deduplicates their `rewardToken` addresses, filters settled claims, and returns an exact call to `execute`. `execute` independently validates every token with TokenFactory, approves its wrapped balance, passes the corresponding mainnet address to the Bundler, and forwards `msg.value`. LaPoste refunds unused native value to the contract, which immediately refunds the caller.
 
 `_validateRewardToken` is the trust boundary for that conversion. It proves the supplied Arbitrum token and derived mainnet token map back to each other in TokenFactory. It also rejects duplicates because each supplied wrapper bridges the contract's full balance; allowing the same balance twice would make the Bundler's second pull fail.
 
@@ -39,41 +39,48 @@ The operational address is an ERC-1967 UUPS proxy. Stake DAO points protected Ye
 
 ## Bot flow
 
-The normal weekly flow is one state-changing call:
+The normal weekly flow is one planning call followed by at most one state-changing call:
 
 1. Discover candidate `(campaignId, epoch)` pairs off-chain from VoteMarket data.
-2. Read each campaign's Arbitrum `rewardToken` and deduplicate the addresses.
-3. Call `getWork(claims, rewardTokens)`.
-4. If `claimsPending` is true but `recipientReady` is false, alert rather than submitting those claims.
-5. If `(recipientReady && claimsPending) || bridgePending`, simulate/estimate `execute` with a conservative native-fee
-   budget, then send it once. For a bridge-only run while the claim recipient is not ready, pass an empty claim list.
+2. Call `getExecutionPlan(claims)`.
+3. If `claimsPending` is true but `recipientReady` is false, alert. The returned transaction is empty unless an existing
+   reward balance can still be bridged safely.
+4. If `data` is non-empty, simulate `{to: bridger, from: operator, data, value}`. The simulation returns
+   `(claimsPaid, tokensBridged)`.
+5. Send that exact transaction only when simulation succeeds and reports useful work.
 
 ```solidity
-execute(
-    Claim[] claims,
-    address[] rewardTokens
-) payable returns (uint256 claimsPaid, uint256 tokensBridged);
+ExecutionPlan memory plan = bridger.getExecutionPlan(claims);
+
+// RPC transaction fields supplied directly by the plan:
+// to:    address(bridger)
+// data:  plan.data
+// value: plan.value
 ```
 
-`getWork` returns:
+`getExecutionPlan` returns:
 
 - `recipientReady`: whether VoteMarket currently routes Yearn voter rewards to this contract;
 - `claimsPending`: whether any supplied claim is unclaimed, independently of recipient configuration;
-- `bridgePending`: whether any supplied wrapped token has a balance to bridge;
-- one `unclaimed` flag per candidate claim;
-- the mainnet-native address and current bridge amount for every supplied reward token.
+- `bridgePending`: whether any derived wrapped token already has a balance to bridge;
+- `value`: management's conservative bridge-fee budget, or zero when there is no executable work;
+- `data`: exact `execute` calldata, or empty bytes when there is no executable work;
+- the deduplicated Arbitrum reward tokens, corresponding mainnet-native tokens, and current balances.
 
-`claimsPending` and the `unclaimed` flags are idempotency checks, not full eligibility proofs. Campaign timing, oracle
-validity, hooks, and allowlists should remain part of off-chain campaign discovery. `execute` skips claims already
-completed by another bot, so racing or repeated submissions are harmless.
+`claimsPending` is an idempotency check, not full eligibility proof. Campaign timing, oracle validity, hooks, and
+allowlists should remain part of off-chain campaign discovery. Simulation exercises the actual claim and bridge path.
+`execute` revalidates everything and skips claims completed after planning, so stale or racing plans remain harmless.
 
-An empty claim list supports bridge-only runs after third parties have claimed into this contract. An empty reward-token list supports claim-only runs. Supplying both empty reverts.
+The planner derives tokens from every supplied campaign, including settled claims, so it can produce bridge-only calldata
+for balances already held by the proxy. Operators may still call `execute([], rewardTokens)` directly to recover an
+unexpected canonical wrapper not represented by the current claim candidates. An empty reward-token list supports
+claim-only runs. Supplying both arrays empty reverts.
 
 ### Destination gas policy
 
 The bot does not choose or estimate destination execution gas. Arbitrum transaction estimation only covers the source transaction; it cannot reliably measure the later Ethereum `LaPoste.receiveMessage` call, whose work grows with the token count. LaPoste's [CCIP adapter](https://github.com/stake-dao/laposte/blob/c7c7d196a15cb6e91977b5a2b12b73c669838898/src/ccip/Adapter.sol#L76-L101) adds its own 50,000 base gas to the configured execution limit.
 
-The proxy starts with `destinationGasLimit = 1_000_000`. The observed 12-token manual bridge used `644,136`, so the default leaves meaningful headroom for the same batch shape. Only the Safe can update the policy with `setDestinationGasLimit`; the bot only sends a conservative native-fee budget, and LaPoste refunds the unused amount in the same transaction.
+The proxy starts with `destinationGasLimit = 1_000_000`. The observed 12-token manual bridge used `644,136`, so the default leaves meaningful headroom for the same batch shape. The planner also starts with `bridgeFeeBudget = 1 ether`. This is a conservative budget rather than an exact quote because CCIP prices the message inside the bridge call. Only the Safe can update either policy; `getExecutionPlan` returns the current budget and LaPoste refunds the unused amount in the same transaction. If the budget becomes insufficient, simulation fails before the bot sends anything.
 
 ## Security model
 
@@ -81,7 +88,7 @@ The proxy starts with `destinationGasLimit = 1_000_000`. The observed 12-token m
 - Executors can only claim for the fixed Yearn voter.
 - The destination chain is fixed to Ethereum (`1`).
 - Executors cannot choose the L1 receiver; only the Safe owner can change it.
-- Executors cannot choose destination execution gas; only the Safe can update it.
+- Only the Safe can change destination execution gas or the planner's recommended fee budget.
 - Only canonical TokenFactory wrappers can be bridged, and duplicate inputs revert explicitly.
 - Token allowances are exact and consumed by each bridge rather than left unlimited.
 - Bridge value comes only from the current call. Pre-existing native balance is retained for owner recovery.
@@ -102,7 +109,7 @@ cp .env.example .env
 # Set ARBITRUM_RPC_URL, OPERATOR, and PRIVATE_KEY.
 ```
 
-`OWNER` defaults to the yLockers Safe, `L1_RECIPIENT` defaults to the Fee Burner, and `DESTINATION_GAS_LIMIT` defaults to `1,000,000`. They may be overridden during simulation/deployment.
+`OWNER` defaults to the yLockers Safe, `L1_RECIPIENT` defaults to the Fee Burner, `DESTINATION_GAS_LIMIT` defaults to `1,000,000`, and `BRIDGE_FEE_BUDGET` defaults to `1 ether`. They may be overridden during simulation/deployment.
 
 ```sh
 set -a
@@ -141,7 +148,7 @@ TokenFactory is read from `newBundler` during the setter. A failed recipient che
 
 The test suite contains no protocol or token mocks and forks whatever Arbitrum head the configured RPC returns. It verifies the deployed VoteMarket, Safe, Bundler, TokenFactory, and LaPoste configuration rather than recreating those dependencies. Tests deploy the real OZ proxy, initialize it atomically, prove implementation and proxy initializers are locked, perform a multisig-authorized upgrade, and verify every storage value survives.
 
-At the current head, Yearn's observed weekly claims are already settled. The suite uses that durable on-chain state to test idempotent claim skipping and a real unclaimed input to test the protected-recipient guard. It also repoints to the real legacy VoteMarket only after configuring the proxy there. To exercise the bridge independently, it moves a small amount of deployed pWFRAX from VoteMarket's real fork balance into the proxy, then verifies the live Bundler and LaPoste burn it, consume the exact approval, increment the Ethereum message nonce, preserve pre-existing native funds, and refund unused execution value. No token storage is rewritten.
+At the current head, Yearn's observed weekly claims are already settled. The suite uses that durable on-chain state to verify that the planner derives pWFRAX from the live campaign, filters settled claims, deduplicates repeated campaigns, reports blocked claims, and returns exact combined or bridge-only calldata. A test sends the returned `data` and `value` without reconstructing them. The suite also repoints to the real legacy VoteMarket only after configuring the proxy there. To exercise the bridge independently, it moves a small amount of deployed pWFRAX from VoteMarket's real fork balance into the proxy, then verifies the live Bundler and LaPoste burn it, consume the exact approval, increment the Ethereum message nonce, preserve pre-existing native funds, and refund unused execution value. No token storage is rewritten.
 
 The fork verifies the complete Arbitrum-side handoff. It does not impersonate the CCIP adapter to relay an asynchronous message on a separate mainnet fork; destination delivery remains the bridge protocol's responsibility.
 

@@ -85,7 +85,8 @@ abstract contract Setup is Test {
 
         implementation = new VMBridger();
         bytes memory initializer = abi.encodeCall(
-            VMBridger.initialize, (YLOCKERS_SAFE, OPERATOR, FEE_BURNER, VOTEMARKET, BUNDLER, DESTINATION_GAS_LIMIT)
+            VMBridger.initialize,
+            (YLOCKERS_SAFE, OPERATOR, FEE_BURNER, VOTEMARKET, BUNDLER, DESTINATION_GAS_LIMIT, BRIDGE_FEE_BUDGET)
         );
         bridger = VMBridger(payable(address(new ERC1967Proxy(address(implementation), initializer))));
 

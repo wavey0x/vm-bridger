@@ -24,6 +24,18 @@ contract VMBridger is Ownable2StepUpgradeable, UUPSUpgradeable, ReentrancyGuard 
         uint256 epoch;
     }
 
+    /// @notice A complete transaction recipe for the supplied claim candidates.
+    struct ExecutionPlan {
+        bool recipientReady;
+        bool claimsPending;
+        bool bridgePending;
+        uint256 value;
+        bytes data;
+        address[] rewardTokens;
+        address[] nativeTokens;
+        uint256[] balances;
+    }
+
     /// @dev Yearn's veCRV voter on Ethereum. VoteMarket accounts for its votes cross-chain.
     address public constant YEARN_VOTER = 0xF147b8125d2ef93FB6965Db97D6746952a133934;
 
@@ -48,12 +60,16 @@ contract VMBridger is Ownable2StepUpgradeable, UUPSUpgradeable, ReentrancyGuard 
     /// @notice Destination execution gas supplied to LaPoste.
     uint256 public destinationGasLimit;
 
+    /// @notice Conservative native value recommended for bridge execution.
+    uint256 public bridgeFeeBudget;
+
     /// @dev Reserved storage for future upgrades.
     // forge-lint: disable-next-line(mixed-case-variable)
-    uint256[44] private __gap;
+    uint256[43] private __gap;
 
     error DuplicateRewardToken(address token);
     error EmptyInput();
+    error InvalidFeeBudget();
     error InvalidGasLimit();
     error OwnershipRenunciationDisabled();
     error RecipientNotConfigured(address currentRecipient);
@@ -62,6 +78,7 @@ contract VMBridger is Ownable2StepUpgradeable, UUPSUpgradeable, ReentrancyGuard 
     error ZeroAddress();
 
     event DependenciesSet(address indexed votemarket, address indexed bundler, address indexed tokenFactory);
+    event BridgeFeeBudgetSet(uint256 oldFeeBudget, uint256 newFeeBudget);
     event DestinationGasLimitSet(uint256 oldGasLimit, uint256 newGasLimit);
     event Executed(address indexed caller, uint256 claimsPaid, uint256 tokensBridged);
     event ExecutorSet(address indexed executor, bool approved);
@@ -80,28 +97,33 @@ contract VMBridger is Ownable2StepUpgradeable, UUPSUpgradeable, ReentrancyGuard 
     /// @param initialVotemarket Current Curve VoteMarket on Arbitrum.
     /// @param initialBundler Current VoteMarket/LaPoste Bundler on Arbitrum.
     /// @param initialDestinationGasLimit Destination execution gas supplied to LaPoste.
+    /// @param initialBridgeFeeBudget Conservative native value recommended for bridge execution.
     function initialize(
         address initialOwner,
         address initialExecutor,
         address initialL1Recipient,
         address initialVotemarket,
         address initialBundler,
-        uint256 initialDestinationGasLimit
+        uint256 initialDestinationGasLimit,
+        uint256 initialBridgeFeeBudget
     ) external initializer {
         __Ownable_init(initialOwner);
         __Ownable2Step_init();
 
         if (initialExecutor == address(0) || initialL1Recipient == address(0)) revert ZeroAddress();
         if (initialDestinationGasLimit == 0) revert InvalidGasLimit();
+        if (initialBridgeFeeBudget == 0) revert InvalidFeeBudget();
 
         approvedExecutors[initialExecutor] = true;
         l1Recipient = initialL1Recipient;
         destinationGasLimit = initialDestinationGasLimit;
+        bridgeFeeBudget = initialBridgeFeeBudget;
         _setDependencies(initialVotemarket, initialBundler);
 
         emit ExecutorSet(initialExecutor, true);
         emit L1RecipientSet(address(0), initialL1Recipient);
         emit DestinationGasLimitSet(0, initialDestinationGasLimit);
+        emit BridgeFeeBudgetSet(0, initialBridgeFeeBudget);
     }
 
     /// @notice Claims pending campaigns and bridges complete balances of the supplied reward tokens.
@@ -129,47 +151,47 @@ contract VMBridger is Ownable2StepUpgradeable, UUPSUpgradeable, ReentrancyGuard 
         emit Executed(msg.sender, claimsPaid, tokensBridged);
     }
 
-    /// @notice Returns independent claim and bridge readiness for the supplied work in one RPC call.
-    /// @return recipientReady Whether VoteMarket routes Yearn voter rewards to this contract.
-    /// @return claimsPending Whether at least one supplied claim is unclaimed.
-    /// @return bridgePending Whether at least one supplied reward token has a non-zero balance.
-    /// @return unclaimed One idempotency flag per supplied claim.
-    /// @return nativeTokens The mainnet-native token corresponding to each supplied reward token.
-    /// @return amounts The current balance of each supplied reward token.
-    /// @dev `claimsPending` and `unclaimed` do not prove VoteMarket eligibility; campaign discovery remains off-chain.
-    function getWork(Claim[] calldata claims, address[] calldata rewardTokens)
-        external
-        view
-        returns (
-            bool recipientReady,
-            bool claimsPending,
-            bool bridgePending,
-            bool[] memory unclaimed,
-            address[] memory nativeTokens,
-            uint256[] memory amounts
-        )
-    {
+    /// @notice Builds the exact calldata and value needed to process supplied claim candidates.
+    /// @dev Pending status is an idempotency check, not full VoteMarket eligibility proof. The caller
+    /// should simulate the returned transaction before sending it. Empty `data` means no work is executable.
+    function getExecutionPlan(Claim[] calldata claims) external view returns (ExecutionPlan memory plan) {
         IVotemarket currentVotemarket = votemarket;
-        recipientReady = currentVotemarket.recipients(YEARN_VOTER) == address(this);
-        unclaimed = new bool[](claims.length);
+        plan.recipientReady = currentVotemarket.recipients(YEARN_VOTER) == address(this);
+
+        Claim[] memory pendingClaims = new Claim[](claims.length);
+        uint256 pendingCount;
 
         for (uint256 i; i < claims.length; ++i) {
             Claim calldata item = claims[i];
-            unclaimed[i] = currentVotemarket.totalClaimedByAccount(item.campaignId, item.epoch, YEARN_VOTER) == 0;
-            if (unclaimed[i]) claimsPending = true;
+            if (currentVotemarket.totalClaimedByAccount(item.campaignId, item.epoch, YEARN_VOTER) == 0) {
+                pendingClaims[pendingCount] = item;
+                ++pendingCount;
+                plan.claimsPending = true;
+            }
         }
 
-        nativeTokens = new address[](rewardTokens.length);
-        amounts = new uint256[](rewardTokens.length);
+        plan.rewardTokens = _deriveRewardTokens(currentVotemarket, claims);
+        uint256 tokenCount = plan.rewardTokens.length;
+        plan.nativeTokens = new address[](tokenCount);
+        plan.balances = new uint256[](tokenCount);
 
-        for (uint256 i; i < rewardTokens.length; ++i) {
-            address rewardToken = rewardTokens[i];
-            address nativeToken = _validateRewardToken(rewardTokens, i, rewardToken);
-            nativeTokens[i] = nativeToken;
-
-            amounts[i] = IERC20(rewardToken).balanceOf(address(this));
-            if (amounts[i] > 0) bridgePending = true;
+        for (uint256 i; i < tokenCount; ++i) {
+            address rewardToken = plan.rewardTokens[i];
+            plan.nativeTokens[i] = _getNativeToken(rewardToken);
+            plan.balances[i] = IERC20(rewardToken).balanceOf(address(this));
+            if (plan.balances[i] != 0) plan.bridgePending = true;
         }
+
+        uint256 executableClaimCount = plan.recipientReady ? pendingCount : 0;
+        if (executableClaimCount == 0 && !plan.bridgePending) return plan;
+
+        Claim[] memory executableClaims = new Claim[](executableClaimCount);
+        for (uint256 i; i < executableClaimCount; ++i) {
+            executableClaims[i] = pendingClaims[i];
+        }
+
+        plan.value = bridgeFeeBudget;
+        plan.data = abi.encodeCall(VMBridger.execute, (executableClaims, plan.rewardTokens));
     }
 
     /// @notice Adds or removes an executor. The owner is always authorized.
@@ -208,6 +230,15 @@ contract VMBridger is Ownable2StepUpgradeable, UUPSUpgradeable, ReentrancyGuard 
         uint256 oldGasLimit = destinationGasLimit;
         destinationGasLimit = newGasLimit;
         emit DestinationGasLimitSet(oldGasLimit, newGasLimit);
+    }
+
+    /// @notice Updates the conservative native value returned by `getExecutionPlan`.
+    function setBridgeFeeBudget(uint256 newFeeBudget) external onlyOwner {
+        if (newFeeBudget == 0) revert InvalidFeeBudget();
+
+        uint256 oldFeeBudget = bridgeFeeBudget;
+        bridgeFeeBudget = newFeeBudget;
+        emit BridgeFeeBudgetSet(oldFeeBudget, newFeeBudget);
     }
 
     /// @notice Recovers an ERC-20 to the owner.
@@ -294,16 +325,60 @@ contract VMBridger is Ownable2StepUpgradeable, UUPSUpgradeable, ReentrancyGuard 
         view
         returns (address nativeToken)
     {
+        nativeToken = _getNativeToken(rewardToken);
+
+        for (uint256 i; i < index; ++i) {
+            if (rewardTokens[i] == rewardToken) revert DuplicateRewardToken(rewardToken);
+        }
+    }
+
+    function _deriveRewardTokens(IVotemarket currentVotemarket, Claim[] calldata claims)
+        private
+        view
+        returns (address[] memory rewardTokens)
+    {
+        address[] memory uniqueRewardTokens = new address[](claims.length);
+        uint256 tokenCount;
+
+        for (uint256 i; i < claims.length; ++i) {
+            uint256 campaignId = claims[i].campaignId;
+            bool campaignSeen;
+            for (uint256 j; j < i; ++j) {
+                if (claims[j].campaignId == campaignId) {
+                    campaignSeen = true;
+                    break;
+                }
+            }
+            if (campaignSeen) continue;
+
+            IVotemarket.Campaign memory campaign = currentVotemarket.getCampaign(campaignId);
+            address rewardToken = campaign.rewardToken;
+            bool tokenSeen;
+            for (uint256 j; j < tokenCount; ++j) {
+                if (uniqueRewardTokens[j] == rewardToken) {
+                    tokenSeen = true;
+                    break;
+                }
+            }
+            if (!tokenSeen) {
+                uniqueRewardTokens[tokenCount] = rewardToken;
+                ++tokenCount;
+            }
+        }
+
+        rewardTokens = new address[](tokenCount);
+        for (uint256 i; i < tokenCount; ++i) {
+            rewardTokens[i] = uniqueRewardTokens[i];
+        }
+    }
+
+    function _getNativeToken(address rewardToken) private view returns (address nativeToken) {
         ITokenFactory currentTokenFactory = tokenFactory;
         nativeToken = currentTokenFactory.nativeTokens(rewardToken);
         if (
             rewardToken == address(0) || nativeToken == address(0)
                 || currentTokenFactory.wrappedTokens(nativeToken) != rewardToken
         ) revert UnsupportedRewardToken(rewardToken);
-
-        for (uint256 i; i < index; ++i) {
-            if (rewardTokens[i] == rewardToken) revert DuplicateRewardToken(rewardToken);
-        }
     }
 
     function _setDependencies(address newVotemarket, address newBundler) private {
