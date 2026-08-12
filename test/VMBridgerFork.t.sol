@@ -41,11 +41,18 @@ contract VMBridgerForkTest is Setup {
         VMBridger.Claim[] memory claims = _settledClaims();
         address[] memory rewards = _rewards();
 
-        (bool ready, bool needed, bool[] memory unclaimed, address[] memory nativeTokens, uint256[] memory amounts) =
-            bridger.getWork(claims, rewards);
+        (
+            bool ready,
+            bool claimsPending,
+            bool bridgePending,
+            bool[] memory unclaimed,
+            address[] memory nativeTokens,
+            uint256[] memory amounts
+        ) = bridger.getWork(claims, rewards);
 
         assertFalse(ready);
-        assertFalse(needed);
+        assertFalse(claimsPending);
+        assertFalse(bridgePending);
         assertFalse(unclaimed[0]);
         assertEq(nativeTokens[0], L1_FRAX);
         assertEq(amounts[0], 0);
@@ -53,9 +60,10 @@ contract VMBridgerForkTest is Setup {
         _configureRecipient();
         _seedReward(BRIDGE_AMOUNT);
 
-        (ready, needed, unclaimed, nativeTokens, amounts) = bridger.getWork(claims, rewards);
+        (ready, claimsPending, bridgePending, unclaimed, nativeTokens, amounts) = bridger.getWork(claims, rewards);
         assertTrue(ready);
-        assertTrue(needed);
+        assertFalse(claimsPending);
+        assertTrue(bridgePending);
         assertFalse(unclaimed[0]);
         assertEq(nativeTokens[0], L1_FRAX);
         assertEq(amounts[0], BRIDGE_AMOUNT);
@@ -66,15 +74,18 @@ contract VMBridgerForkTest is Setup {
 
         assertEq(IVotemarket(VOTEMARKET).totalClaimedByAccount(UNCLAIMED_CAMPAIGN, UNCLAIMED_EPOCH, YEARN_VOTER), 0);
 
-        (bool ready, bool needed, bool[] memory unclaimed,,) = bridger.getWork(claims, new address[](0));
+        (bool ready, bool claimsPending, bool bridgePending, bool[] memory unclaimed,,) =
+            bridger.getWork(claims, new address[](0));
         assertFalse(ready);
-        assertFalse(needed);
+        assertTrue(claimsPending);
+        assertFalse(bridgePending);
         assertTrue(unclaimed[0]);
 
         _configureRecipient();
-        (ready, needed, unclaimed,,) = bridger.getWork(claims, new address[](0));
+        (ready, claimsPending, bridgePending, unclaimed,,) = bridger.getWork(claims, new address[](0));
         assertTrue(ready);
-        assertTrue(needed);
+        assertTrue(claimsPending);
+        assertFalse(bridgePending);
         assertTrue(unclaimed[0]);
     }
 
@@ -107,8 +118,10 @@ contract VMBridgerForkTest is Setup {
         assertGt(operatorBalanceBefore - OPERATOR.balance, 0);
         assertLt(operatorBalanceBefore - OPERATOR.balance, BRIDGE_FEE_BUDGET);
 
-        (, bool needed, bool[] memory unclaimed,, uint256[] memory amounts) = bridger.getWork(claims, rewards);
-        assertFalse(needed);
+        (, bool claimsPending, bool bridgePending, bool[] memory unclaimed,, uint256[] memory amounts) =
+            bridger.getWork(claims, rewards);
+        assertFalse(claimsPending);
+        assertFalse(bridgePending);
         assertFalse(unclaimed[0]);
         assertEq(amounts[0], 0);
     }

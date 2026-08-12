@@ -129,14 +129,21 @@ contract VMBridger is Ownable2StepUpgradeable, UUPSUpgradeable, ReentrancyGuard 
         emit Executed(msg.sender, claimsPaid, tokensBridged);
     }
 
-    /// @notice Returns the supplied work's idempotency state and bridge balances in one RPC call.
-    /// @dev `unclaimed` does not prove VoteMarket eligibility; campaign discovery remains off-chain.
+    /// @notice Returns independent claim and bridge readiness for the supplied work in one RPC call.
+    /// @return recipientReady Whether VoteMarket routes Yearn voter rewards to this contract.
+    /// @return claimsPending Whether at least one supplied claim is unclaimed.
+    /// @return bridgePending Whether at least one supplied reward token has a non-zero balance.
+    /// @return unclaimed One idempotency flag per supplied claim.
+    /// @return nativeTokens The mainnet-native token corresponding to each supplied reward token.
+    /// @return amounts The current balance of each supplied reward token.
+    /// @dev `claimsPending` and `unclaimed` do not prove VoteMarket eligibility; campaign discovery remains off-chain.
     function getWork(Claim[] calldata claims, address[] calldata rewardTokens)
         external
         view
         returns (
             bool recipientReady,
-            bool workNeeded,
+            bool claimsPending,
+            bool bridgePending,
             bool[] memory unclaimed,
             address[] memory nativeTokens,
             uint256[] memory amounts
@@ -149,7 +156,7 @@ contract VMBridger is Ownable2StepUpgradeable, UUPSUpgradeable, ReentrancyGuard 
         for (uint256 i; i < claims.length; ++i) {
             Claim calldata item = claims[i];
             unclaimed[i] = currentVotemarket.totalClaimedByAccount(item.campaignId, item.epoch, YEARN_VOTER) == 0;
-            if (recipientReady && unclaimed[i]) workNeeded = true;
+            if (unclaimed[i]) claimsPending = true;
         }
 
         nativeTokens = new address[](rewardTokens.length);
@@ -161,7 +168,7 @@ contract VMBridger is Ownable2StepUpgradeable, UUPSUpgradeable, ReentrancyGuard 
             nativeTokens[i] = nativeToken;
 
             amounts[i] = IERC20(rewardToken).balanceOf(address(this));
-            if (amounts[i] > 0) workNeeded = true;
+            if (amounts[i] > 0) bridgePending = true;
         }
     }
 

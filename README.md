@@ -44,7 +44,9 @@ The normal weekly flow is one state-changing call:
 1. Discover candidate `(campaignId, epoch)` pairs off-chain from VoteMarket data.
 2. Read each campaign's Arbitrum `rewardToken` and deduplicate the addresses.
 3. Call `getWork(claims, rewardTokens)`.
-4. If `workNeeded` is true, simulate/estimate `execute` with a conservative native-fee budget, then send it once.
+4. If `claimsPending` is true but `recipientReady` is false, alert rather than submitting those claims.
+5. If `(recipientReady && claimsPending) || bridgePending`, simulate/estimate `execute` with a conservative native-fee
+   budget, then send it once. For a bridge-only run while the claim recipient is not ready, pass an empty claim list.
 
 ```solidity
 execute(
@@ -56,11 +58,14 @@ execute(
 `getWork` returns:
 
 - `recipientReady`: whether VoteMarket currently routes Yearn voter rewards to this contract;
-- `workNeeded`: VoteMarket is configured and a supplied claim is unclaimed, or a supplied wrapped token has a balance;
+- `claimsPending`: whether any supplied claim is unclaimed, independently of recipient configuration;
+- `bridgePending`: whether any supplied wrapped token has a balance to bridge;
 - one `unclaimed` flag per candidate claim;
 - the mainnet-native address and current bridge amount for every supplied reward token.
 
-The `unclaimed` flags are idempotency checks, not full eligibility proofs. Campaign timing, oracle validity, hooks, and allowlists should remain part of off-chain campaign discovery. `execute` skips claims already completed by another bot, so racing or repeated submissions are harmless.
+`claimsPending` and the `unclaimed` flags are idempotency checks, not full eligibility proofs. Campaign timing, oracle
+validity, hooks, and allowlists should remain part of off-chain campaign discovery. `execute` skips claims already
+completed by another bot, so racing or repeated submissions are harmless.
 
 An empty claim list supports bridge-only runs after third parties have claimed into this contract. An empty reward-token list supports claim-only runs. Supplying both empty reverts.
 
